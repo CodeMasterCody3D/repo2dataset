@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Turn GitHub repos into AI training datasets.
 
-Extracts full source code + bug-fix PRs + fix commits + closed issues,
-assembles them into structured (problem→solution→diff) JSONL examples.
+Exports source files, merged bug-fix pull requests, and fix commits
+as structured JSONL examples.
 
 Repo discovery sources:
   - github : GitHub API search (default, needs GITHUB_TOKEN for high limits)
@@ -14,38 +14,105 @@ Usage:
   python src/repo2dataset.py all --source hf --language python --domain cli --output ./dataset
 """
 
-import argparse, json, os, re, subprocess, sys, textwrap
-from pathlib import Path
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError
 
 GITHUB_API = "https://api.github.com"
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
+FIX_WORDS = re.compile(r"\b(?:bug(?:s|fix(?:es)?)?|fix(?:es|ed|ing)?|hotfix|"
+                       r"patch|resolv(?:e|es|ed|ing)|error(?:s)?|crash(?:es|ed|ing)?)\b",
+                       re.IGNORECASE)
+SOURCE_SUFFIXES = {
+    ".py", ".pyi", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go",
+    ".java", ".rb", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cs", ".kt",
+    ".kts", ".swift", ".scala", ".zig", ".rl", ".sh", ".bash", ".zsh", ".ps1",
+    ".php", ".lua", ".cu", ".cuh", ".sql", ".html", ".css", ".vue", ".svelte",
+    ".dart", ".ex", ".exs", ".r", ".jl", ".pl", ".cmake",
+}
+SOURCE_FILENAMES = {"makefile", "cmakelists.txt", "dockerfile"}
+SKIP_DIRS = {"node_modules", "vendor", ".git", "target", "build", "dist", "__pycache__",
+             ".venv", "venv", "env", ".tox", "egg-info", "site-packages"}
+TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__"}
+TEST_MARKERS = ("test_", "test-", "test.", "spec_", "spec-", "spec.")
+TEST_SUFFIXES = ("_test", "-test", ".test", "_spec", "-spec", ".spec")
+MAX_SOURCE_BYTES = 50_000
+
+
+class DatasetError(Exception):
+    """A build or input error the user can act on."""
+
+
+def normalize_repo(value):
+    repo = value.strip()
+    if "://" in repo:
+        parsed = urlsplit(repo)
+        if parsed.scheme not in {"https", "http"} or parsed.netloc.lower() not in {
+            "github.com", "www.github.com"
+        }:
+            raise DatasetError("Use owner/repo or a GitHub repository URL.")
+        repo = parsed.path.strip("/")
+    repo = repo.rstrip("/")
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not REPO_NAME.fullmatch(repo) or repo.split("/")[1] in {".", ".."}:
+        raise DatasetError("Use owner/repo or the GitHub repository's main URL.")
+    return repo
+
+
+def github_token(explicit=None):
+    return explicit or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
 
 def eprint(*a, **kw):
     print(*a, file=sys.stderr, **kw)
 
-def gh_api(path, token=None):
+
+def github_read(path, token=None, *, params=None, accept="application/vnd.github+json"):
     url = f"{GITHUB_API}{path}"
-    headers = {"Accept": "application/vnd.github.v3+json", "User-Agent": "repo2dataset"}
+    if params:
+        url += "?" + urlencode(params)
+    headers = {"Accept": accept, "User-Agent": "repo2dataset"}
     if token:
-        headers["Authorization"] = f"token {token}"
-    req = Request(url, headers=headers)
+        headers["Authorization"] = f"Bearer {token}"
     try:
-        with urlopen(req, timeout=15) as r:
-            return json.loads(r.read())
-    except HTTPError as e:
-        eprint(f"API error {e.code} for {url}: {e.read().decode()}")
-        return None
+        with urlopen(Request(url, headers=headers), timeout=30) as response:
+            return response.read()
+    except HTTPError as exc:
+        message = f"GitHub API returned HTTP {exc.code} for {path}"
+        if exc.code == 429 or exc.headers.get("X-RateLimit-Remaining") == "0":
+            message += " (rate limit reached; wait or set GITHUB_TOKEN)"
+        exc.close()
+        raise DatasetError(message) from exc
+    except (URLError, OSError) as exc:
+        raise DatasetError(f"Could not read {path} from the GitHub API: {exc}") from exc
+
+
+def gh_api(path, token=None, *, params=None):
+    try:
+        return json.loads(github_read(path, token, params=params))
+    except ValueError as exc:
+        raise DatasetError(f"GitHub returned invalid JSON for {path}") from exc
+
 
 def search_repos(language, domain=None, min_stars=1000, limit=10, source="github", token=None):
+    if min_stars < 0 or not 1 <= limit <= 100:
+        raise DatasetError("Use a nonnegative star count and a repository limit from 1 to 100.")
     if source == "hf":
         return search_repos_hf(language, domain, min_stars, limit)
-    q = f"language:{language} stars:>{min_stars}"
+    q = f"language:{language} stars:>={min_stars}"
     if domain:
         q += f" topic:{domain}"
-    data = gh_api(f"/search/repositories?q={q}&sort=stars&per_page={limit}", token)
-    if not data:
-        return []
+    data = gh_api("/search/repositories", token, params={"q": q, "sort": "stars", "per_page": limit})
     return [{
         "full_name": r["full_name"],
         "stars": r["stargazers_count"],
@@ -92,185 +159,228 @@ def search_repos_hf(language, domain=None, min_stars=1000, limit=10):
     eprint(f"  Found {len(results)} repos matching {language} >= {min_stars}★")
     return results
 
-def extract_code(repo, clone_dir, output_file, include_tests=True, max_files=200, token=None):
-    """Clone repo and write each source file as a training example."""
-    repo_dir = Path(clone_dir) / repo.replace("/", "_")
-    if not repo_dir.exists():
-        eprint(f"Cloning {repo}...")
-        subprocess.run(
-            ["git", "clone", "--depth", "1", f"https://github.com/{repo}.git", str(repo_dir)],
-            capture_output=True, timeout=120
+def run_git(*args, cwd=None):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        result = subprocess.run(
+            ["git", *args], cwd=cwd, env=env, capture_output=True, timeout=120
         )
+    except FileNotFoundError as exc:
+        raise DatasetError("Install Git and make sure it is on PATH.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DatasetError(f"Git {args[0]} timed out.") from exc
+    if result.returncode:
+        errors = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        detail = errors[-1] if errors else f"exit code {result.returncode}"
+        raise DatasetError(f"Git {args[0]} failed: {detail}")
+    return result.stdout
 
-    exts = {".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".rb",
-            ".c", ".cpp", ".h", ".hpp", ".kt", ".swift", ".scala", ".zig", ".rl"}
-    skip_dirs = {"node_modules", "vendor", ".git", "target", "build", "dist",
-                 "__pycache__", ".venv", "venv", "env", ".tox", "egg-info", "site-packages"}
 
-    examples = []
-    for fpath in repo_dir.rglob("*"):
-        if fpath.suffix not in exts:
-            continue
-        if any(p in skip_dirs for p in fpath.parts):
-            continue
-        if not include_tests and ("test" in fpath.stem.lower() or "spec" in fpath.stem.lower()):
-            continue
+def clone_repo(repo, repo_dir, depth):
+    run_git("clone", "--quiet", "--no-checkout", "--no-tags", "--depth", str(depth),
+            f"https://github.com/{repo}.git", str(repo_dir))
+    return run_git("rev-parse", "--verify", "HEAD", cwd=repo_dir).decode("ascii").strip()
 
+
+def is_test_file(path):
+    stem = path.stem.lower()
+    return (
+        any(part.lower() in TEST_DIRS for part in path.parts[:-1])
+        or stem in {"test", "tests", "spec", "specs", "conftest"}
+        or stem.startswith(TEST_MARKERS)
+        or stem.endswith(TEST_SUFFIXES)
+        or path.stem.endswith(("Test", "Tests", "Spec", "Specs"))
+    )
+
+
+def code_examples(repo, repo_dir, revision, include_tests, max_files):
+    # Read the pinned Git tree without checking out files or following symlinks.
+    tree = run_git("ls-tree", "-r", "-z", "-l", revision, cwd=repo_dir)
+    count = 0
+    for entry in tree.split(b"\0"):
+        if not entry:
+            continue
+        metadata, filename = entry.split(b"\t", 1)
+        mode, _, oid, size = metadata.split()
+        if mode not in {b"100644", b"100755"} or not 0 < int(size) <= MAX_SOURCE_BYTES:
+            continue
         try:
-            size = fpath.stat().st_size
-            if size > 50_000:  # skip files > 50 KB
-                continue
-            content = fpath.read_text(encoding="utf-8", errors="replace")
-        except Exception:
+            path = PurePosixPath(filename.decode("utf-8"))
+        except UnicodeDecodeError:
+            continue
+        if path.suffix.lower() not in SOURCE_SUFFIXES and path.name.lower() not in SOURCE_FILENAMES:
+            continue
+        if any(part.lower() in SKIP_DIRS for part in path.parts[:-1]):
+            continue
+        if not include_tests and is_test_file(path):
             continue
 
-        rel = fpath.relative_to(repo_dir)
-        examples.append({
-            "instruction": f"Write the file `{rel}` from {repo}",
+        blob = run_git("cat-file", "blob", oid.decode("ascii"), cwd=repo_dir)
+        if b"\0" in blob or blob.startswith(b"version https://git-lfs.github.com/spec/v1"):
+            continue
+        try:
+            content = blob.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not content.strip():
+            continue
+        yield {
+            "instruction": f"Write the file `{path}` from {repo}",
             "response": content,
             "repo": repo,
             "source": "code",
-            "path": str(rel),
-        })
-
-        if len(examples) >= max_files:
+            "path": str(path),
+        }
+        count += 1
+        if count >= max_files:
             break
 
-    with open(output_file, "a") as f:
-        for ex in examples:
-            f.write(json.dumps(ex, ensure_ascii=False) + "\n")
 
-    eprint(f"  → {len(examples)} code examples")
-    return len(examples)
-
-def extract_bugfix_prs(repo, output_file, limit=50, token=None):
-    """Extract merged PRs with fix-related labels/titles."""
-    q = f"repo:{repo} type:pr state:merged"
-    data = gh_api(f"/search/issues?q={q}&sort=created&per_page={limit}", token)
-    if not data:
-        return 0
-
-    fix_keywords = re.compile(r"(?i)(fix|bug|hotfix|patch|resolve|error|crash)")
-    examples = []
-
-    for item in data.get("items", []):
+def bugfix_pr_examples(repo, limit, token=None):
+    data = gh_api("/search/issues", token, params={
+        "q": f"repo:{repo} is:pr is:merged", "sort": "created", "per_page": limit,
+    })
+    for item in data["items"][:limit]:
         title = item["title"]
-        if not fix_keywords.search(title):
-            labels = [l["name"] for l in item.get("labels", [])]
-            if not any("bug" in l.lower() or "fix" in l.lower() for l in labels):
-                continue
-
-        pr_data = gh_api(f"/repos/{repo}/pulls/{item['number']}", token)
-        if not pr_data or not pr_data.get("merged"):
+        if not (FIX_WORDS.search(title) or any(FIX_WORDS.search(label["name"])
+                                               for label in item.get("labels", []))):
             continue
-
-        body = (pr_data.get("body") or "").strip()
-        diff_url = pr_data.get("diff_url")
-        patch = ""
-        if diff_url:
-            try:
-                req = Request(diff_url, headers={"User-Agent": "repo2dataset"})
-                if token:
-                    req.add_header("Authorization", f"token {token}")
-                with urlopen(req, timeout=15) as r:
-                    patch = r.read().decode()
-            except Exception:
-                pass
-
-        instruction = title
-        if body:
-            instruction += "\n\n" + body
-
-        examples.append({
-            "instruction": instruction,
-            "response": patch or "(see PR for diff)",
+        number = item["number"]
+        diff = github_read(f"/repos/{repo}/pulls/{number}", token, accept="application/vnd.github.diff")
+        if diff and not diff.startswith(b"diff --git "):
+            raise DatasetError(f"GitHub did not return a diff for {repo}#{number}.")
+        if b"\n@@ " not in diff:
+            continue
+        body = (item.get("body") or "").strip()
+        yield {
+            "instruction": f"{title}\n\n{body}" if body else title,
+            "response": diff.decode("utf-8", errors="replace"),
             "repo": repo,
             "source": "pr",
-            "ref": f"#{item['number']}",
-        })
+            "ref": f"#{number}",
+        }
 
-    with open(output_file, "a") as f:
-        for ex in examples:
-            f.write(json.dumps(ex, ensure_ascii=False) + "\n")
 
-    eprint(f"  → {len(examples)} bug-fix PR examples")
-    return len(examples)
-
-def extract_bugfix_commits(repo, output_file, limit=100, token=None):
-    """Extract commits with fix-related messages."""
-    data = gh_api(f"/repos/{repo}/commits?per_page={limit}", token)
-    if not data:
-        return 0
-
-    fix_re = re.compile(r"(?i)(fix|bug|resolve|close|hotfix|patch|error|crash)")
-    examples = []
-
-    for commit in data:
-        msg = commit["commit"]["message"]
-        if not fix_re.search(msg.split("\n")[0]):
+def fix_commit_examples(repo, repo_dir, revision, limit):
+    history = run_git("log", "-z", "--format=%H%x00%B", f"--max-count={limit}",
+                      revision, cwd=repo_dir)
+    fields = history.rstrip(b"\0").split(b"\0") if history else []
+    for raw_sha, raw_message in zip(fields[::2], fields[1::2]):
+        sha = raw_sha.decode("ascii")
+        message = raw_message.decode("utf-8", errors="replace").strip()
+        if not message or not FIX_WORDS.search(message.splitlines()[0]):
             continue
-
-        sha = commit["sha"]
-        detail = gh_api(f"/repos/{repo}/commits/{sha}", token)
-        if not detail:
+        diff = run_git("show", "--format=", "--first-parent", "-m", "--no-color", "--no-ext-diff",
+                       "--no-textconv", sha, "--", cwd=repo_dir)
+        if b"\n@@ " not in diff:
             continue
-
-        patch = ""
-        files_data = detail.get("files", [])
-        for f in files_data:
-            p = f.get("patch")
-            if p:
-                patch += f"--- {f['filename']}\n+++ {f['filename']}\n{p}\n"
-
-        examples.append({
-            "instruction": msg,
-            "response": patch or "(see commit for diff)",
+        yield {
+            "instruction": message,
+            "response": diff.decode("utf-8", errors="replace"),
             "repo": repo,
             "source": "commit",
             "ref": sha[:8],
-        })
+        }
 
-    with open(output_file, "a") as f:
-        for ex in examples:
-            f.write(json.dumps(ex, ensure_ascii=False) + "\n")
 
-    eprint(f"  → {len(examples)} bug-fix commit examples")
-    return len(examples)
+def write_examples(output, examples):
+    count = 0
+    for row in examples:
+        output.write(json.dumps(row, ensure_ascii=False) + "\n")
+        count += 1
+    return count
 
-def extract_issues(repo, output_file, limit=100, token=None):
-    """Extract closed bug issues."""
-    q = f"repo:{repo} type:issue state:closed label:bug"
-    data = gh_api(f"/search/issues?q={q}&sort=updated&per_page={limit}", token)
-    if not data:
-        return 0
 
-    examples = []
-    for item in data.get("items", []):
-        body = (item.get("body") or "").strip()
-        examples.append({
-            "instruction": item["title"],
-            "response": body or "(no description)",
-            "repo": repo,
-            "source": "issue",
-            "ref": f"#{item['number']}",
-        })
+def publish_dataset(staging, output_dir):
+    dataset = output_dir / "dataset.jsonl"
+    manifest = output_dir / "manifest.json"
+    for destination in (dataset, manifest):
+        if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+            raise DatasetError(f"Cannot replace {destination}. Use a different output directory.")
 
-    with open(output_file, "a") as f:
-        for ex in examples:
-            f.write(json.dumps(ex, ensure_ascii=False) + "\n")
+    backup = staging / "previous-dataset.jsonl"
+    if dataset.exists():
+        shutil.copy2(dataset, backup)
+    (staging / dataset.name).replace(dataset)
+    try:
+        (staging / manifest.name).replace(manifest)
+    except OSError:
+        if backup.exists():
+            backup.replace(dataset)
+        else:
+            dataset.unlink()
+        raise
 
-    eprint(f"  → {len(examples)} issue examples")
-    return len(examples)
 
-def build_manifest(output_dir, repos, counts):
-    manifest = {
-        "total": sum(counts.values()),
-        "by_source": dict(counts),
-        "repos": list(repos),
-        "generated_by": "repo2dataset",
-    }
-    with open(Path(output_dir) / "manifest.json", "w") as f:
-        json.dump(manifest, f, indent=2)
+def build_dataset(repos, output_dir, *, include_code=True, include_tests=False, max_files=200,
+                  include_prs=True, pr_limit=50, include_commits=True, commit_limit=100,
+                  token=None, log=eprint):
+    """Build one UTF-8 JSONL dataset and its manifest for the requested repositories."""
+    repo_names = {}
+    for value in repos:
+        repo = normalize_repo(value)
+        repo_names.setdefault(repo.lower(), repo)
+    if not repo_names:
+        raise DatasetError("Choose at least one GitHub repository.")
+    if max_files < 0 or commit_limit < 0 or not 0 <= pr_limit <= 100:
+        raise DatasetError("File and commit limits must be nonnegative. The PR limit is 0 to 100.")
+    use_code = include_code and max_files > 0
+    use_prs = include_prs and pr_limit > 0
+    use_commits = include_commits and commit_limit > 0
+    if not any((use_code, use_prs, use_commits)):
+        raise DatasetError("Enable at least one source with a positive limit.")
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock = output_dir / ".repo2dataset.lock"
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError as exc:
+        raise DatasetError(f"A dataset build already has a lock in {output_dir}.") from exc
+    try:
+        with TemporaryDirectory(prefix=".repo2dataset-", dir=output_dir) as temp:
+            staging = Path(temp)
+            counts = {}
+            revisions = {}
+            with (staging / "dataset.jsonl").open("w", encoding="utf-8", newline="\n") as output:
+                for repo in repo_names.values():
+                    log(f"\nProcessing {repo}...")
+                    with TemporaryDirectory(prefix="repo-", dir=staging) as work:
+                        repo_dir = Path(work) / "git"
+                        sources = {}
+                        if use_code or use_commits:
+                            # Include one more generation so the oldest scanned commit has a parent.
+                            revision = clone_repo(repo, repo_dir, commit_limit + 1 if use_commits else 1)
+                            revisions[repo] = revision
+                        if use_code:
+                            sources["code"] = code_examples(repo, repo_dir, revision, include_tests, max_files)
+                        if use_prs:
+                            sources["pr"] = bugfix_pr_examples(repo, pr_limit, token)
+                        if use_commits:
+                            sources["commit"] = fix_commit_examples(repo, repo_dir, revision, commit_limit)
+                        for source, examples in sources.items():
+                            added = write_examples(output, examples)
+                            counts[source] = counts.get(source, 0) + added
+                            log(f"  {added} {source} examples")
+
+            total = sum(counts.values())
+            if total == 0:
+                raise DatasetError("No examples matched. Try another repository or enable more sources.")
+            manifest = {
+                "total": total,
+                "by_source": counts,
+                "repos": list(repo_names.values()),
+                "revisions": revisions,
+                "generated_by": "repo2dataset",
+            }
+            (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            publish_dataset(staging, output_dir)
+    finally:
+        lock.unlink()
+    log(f"\nSaved {total} examples to {output_dir / 'dataset.jsonl'}")
+    log(f"Manifest: {output_dir / 'manifest.json'}")
+    return manifest
+
 
 HF_API = "https://huggingface.co/api"
 
@@ -335,74 +445,38 @@ def cmd_hf(args):
         print(f"Configs:     {', '.join(d.get('configs', []))}")
         print(f"License:     {d.get('license', 'N/A')}")
 
+def find_repos(args):
+    return search_repos(args.language, args.domain, args.min_stars, args.limit, args.source, args.token)
+
+
 def cmd_search(args):
-    repos = search_repos(args.language, args.domain, args.min_stars, args.limit, args.source)
+    repos = find_repos(args)
     if not repos:
         eprint("No repos found.")
         return
     print(json.dumps(repos, indent=2))
 
+
+def build_from_args(args, repos):
+    build_dataset(
+        repos, args.output,
+        include_tests=args.include_tests, max_files=args.max_files,
+        include_prs=not args.code_only, pr_limit=args.pr_limit,
+        include_commits=not args.code_only, commit_limit=args.commit_limit,
+        token=args.token,
+    )
+
+
 def cmd_extract(args):
-    output_dir = Path(args.output)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_file = output_dir / "dataset.jsonl"
+    build_from_args(args, [args.repo])
 
-    token = os.environ.get("GITHUB_TOKEN")
-    clone_dir = output_dir / "clones"
-
-    repo = args.repo
-    eprint(f"\nProcessing {repo}...")
-    counts = {}
-
-    n = extract_code(repo, clone_dir, output_file, args.include_tests, args.max_files, token)
-    counts["code"] = n
-
-    if not args.code_only:
-        n = extract_bugfix_prs(repo, output_file, args.pr_limit, token)
-        if n:
-            counts["pr"] = n
-        n = extract_bugfix_commits(repo, output_file, args.commit_limit, token)
-        if n:
-            counts["commit"] = n
-
-    build_manifest(output_dir, {repo}, counts)
-    eprint(f"\nDone. Dataset: {output_file}")
-    eprint(f"Manifest: {output_dir / 'manifest.json'}")
 
 def cmd_all(args):
-    repos = search_repos(args.language, args.domain, args.min_stars, args.limit, args.source)
+    repos = find_repos(args)
     if not repos:
-        eprint("No repos found with those criteria.")
-        return
-    output_dir = Path(args.output)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_file = output_dir / "dataset.jsonl"
+        raise DatasetError("No repos matched the search criteria.")
+    build_from_args(args, [repo["full_name"] for repo in repos])
 
-    token = os.environ.get("GITHUB_TOKEN")
-    clone_dir = output_dir / "clones"
-    all_repos = set()
-    total_counts = {}
-
-    for r in repos:
-        repo = r["full_name"]
-        all_repos.add(repo)
-        eprint(f"\n=== {repo} ({r['stars']} ★) ===")
-        n = extract_code(repo, clone_dir, output_file, args.include_tests, args.max_files, token)
-        total_counts["code"] = total_counts.get("code", 0) + n
-
-        if not args.code_only:
-            n = extract_bugfix_prs(repo, output_file, args.pr_limit, token)
-            if n:
-                total_counts["pr"] = total_counts.get("pr", 0) + n
-            n = extract_bugfix_commits(repo, output_file, args.commit_limit, token)
-            if n:
-                total_counts["commit"] = total_counts.get("commit", 0) + n
-
-    build_manifest(output_dir, all_repos, total_counts)
-    eprint(f"\n{'='*40}")
-    eprint(f"Done. {total_counts.get('code', 0)} code + {total_counts.get('pr', 0)} PR "
-           f"+ {total_counts.get('commit', 0)} commit examples")
-    eprint(f"Dataset: {output_file}")
 
 def cmd_tui(args):
     """Simple interactive TUI."""
@@ -436,58 +510,42 @@ def cmd_tui(args):
                     break
         return
 
-    lang = input("Programming language [Python]: ").strip() or "Python"
-    domain = input("Domain (web/cli/data-science/etc) []: ").strip() or ""
-    stars = input("Min stars [1000]: ").strip() or "1000"
-    count = input("Number of repos [3]: ").strip() or "3"
-    include_tests = input("Include test files? (y/N): ").strip().lower() == "y"
-    do_code = input("Include full source code? (Y/n): ").strip().lower() != "n"
-    output = input("Output directory [./dataset]: ").strip() or "./dataset"
-
-    src = input("Repo source [github/hf]: ").strip().lower() or "github"
-    token = os.environ.get("GITHUB_TOKEN")
-    eprint(f"\nSearching for {lang} repos in '{domain or 'any'} domain'...")
-    repos = search_repos(lang, domain, int(stars), int(count), src, token)
-    if not repos:
-        eprint("Nothing found. Try broader criteria.")
+    if mode == "quit":
         return
+    if mode != "build-dataset":
+        raise DatasetError("Choose build-dataset, browse-hf, or quit.")
 
-    print(f"\nTop repos:")
-    for i, r in enumerate(repos, 1):
-        print(f"  {i}. {r['full_name']} ({r['stars']}★) — {r['description'] or 'no description'}")
+    direct_repo = input("GitHub URL or owner/repo (Enter to search): ").strip()
+    if direct_repo:
+        repo_names = [normalize_repo(direct_repo)]
+    else:
+        mode_source = input("Repo source [github/hf]: ").strip().lower() or "github"
+        if mode_source not in {"github", "hf"}:
+            raise DatasetError("Choose github or hf for repo search.")
+        language = input("Programming language [Python]: ").strip() or "Python"
+        domain = input("GitHub topic (optional): ").strip() or None
+        stars = int(input("Min stars [1000]: ").strip() or "1000")
+        limit = int(input("Number of repos [3]: ").strip() or "3")
+        repos = search_repos(language, domain, stars, limit, mode_source, args.token)
+        if not repos:
+            raise DatasetError("No repos matched the search criteria.")
+        for i, repo in enumerate(repos, 1):
+            print(f"{i}. {repo['full_name']} ({repo['stars']}★) — {repo['description'] or 'no description'}")
+        picks = input("Pick repo numbers separated by commas (Enter for all): ").strip()
+        if picks:
+            indices = [int(index.strip()) for index in picks.split(",")]
+            if any(index < 1 or index > len(repos) for index in indices):
+                raise DatasetError("Select repository numbers shown in the list.")
+            repos = [repos[index - 1] for index in indices]
+        repo_names = [repo["full_name"] for repo in repos]
 
-    picks = input(f"\nPick repos to process (e.g. 1,2,3 or Enter for all): ").strip()
-    if picks:
-        indices = [int(x.strip()) for x in picks.split(",") if x.strip().isdigit()]
-        repos = [repos[i-1] for i in indices if 1 <= i <= len(repos)]
+    include_tests = input("Include test files? (y/N): ").strip().lower() == "y"
+    include_code = input("Include source code? (Y/n): ").strip().lower() != "n"
+    include_history = input("Include merged bug-fix PRs and fix commits? (Y/n): ").strip().lower() != "n"
+    output = input("Output directory [./dataset]: ").strip() or "./dataset"
+    build_dataset(repo_names, output, include_code=include_code, include_tests=include_tests,
+                  include_prs=include_history, include_commits=include_history, token=args.token)
 
-    output_dir = Path(output)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_file = output_dir / "dataset.jsonl"
-    clone_dir = output_dir / "clones"
-    all_repos = set()
-    counts = {}
-
-    for r in repos:
-        repo = r["full_name"]
-        all_repos.add(repo)
-        eprint(f"\n=== {repo} ===")
-        if do_code:
-            n = extract_code(repo, clone_dir, output_file, include_tests, token=token)
-            counts["code"] = counts.get("code", 0) + n
-        n = extract_bugfix_prs(repo, output_file, token=token)
-        if n:
-            counts["pr"] = counts.get("pr", 0) + n
-        n = extract_bugfix_commits(repo, output_file, token=token)
-        if n:
-            counts["commit"] = counts.get("commit", 0) + n
-
-    build_manifest(output_dir, all_repos, counts)
-    total = sum(counts.values())
-    eprint(f"\n{'='*40}")
-    eprint(f"Dataset built: {total} examples → {output_file}")
-    for k, v in counts.items():
-        eprint(f"  {k}: {v}")
 
 def main():
     p = argparse.ArgumentParser(description="repo2dataset — GitHub repos → AI training data")
@@ -505,13 +563,13 @@ def main():
 
     # extract
     ep = sub.add_parser("extract", help="Extract dataset from a single repo")
-    ep.add_argument("--repo", "-r", required=True, help="owner/repo")
+    ep.add_argument("--repo", "-r", required=True, help="GitHub repo URL or owner/repo")
     ep.add_argument("--output", "-o", default="./dataset", help="Output directory")
     ep.add_argument("--include-tests", action="store_true", help="Include test files")
-    ep.add_argument("--max-files", type=int, default=200)
-    ep.add_argument("--pr-limit", type=int, default=50)
-    ep.add_argument("--commit-limit", type=int, default=100)
-    ep.add_argument("--code-only", action="store_true", help="Only extract code, skip PRs")
+    ep.add_argument("--max-files", type=int, default=200, help="Max source files to export (default: 200)")
+    ep.add_argument("--pr-limit", type=int, default=50, help="Merged PRs to scan (0 disables, default: 50)")
+    ep.add_argument("--commit-limit", type=int, default=100, help="Commits to scan (0 disables, default: 100)")
+    ep.add_argument("--code-only", action="store_true", help="Export source files without fetching PR or commit history")
 
     # all
     ap = sub.add_parser("all", help="Search + extract dataset from multiple repos")
@@ -549,19 +607,18 @@ def main():
         p.print_help()
         return
 
-    os.environ.setdefault("GITHUB_TOKEN", args.token or "")
-    os.environ["GIT_PYTHON_GIT_EXECUTABLE"] = "git"  # ensure git is found
+    args.token = github_token(args.token)
+    commands = {
+        "search": cmd_search, "extract": cmd_extract, "all": cmd_all,
+        "tui": cmd_tui, "hf": cmd_hf,
+    }
+    try:
+        commands[args.cmd](args)
+    except (DatasetError, OSError, ValueError, EOFError) as exc:
+        eprint(f"Error: {exc}")
+        return 1
+    return 0
 
-    if args.cmd == "search":
-        cmd_search(args)
-    elif args.cmd == "extract":
-        cmd_extract(args)
-    elif args.cmd == "all":
-        cmd_all(args)
-    elif args.cmd == "tui":
-        cmd_tui(args)
-    elif args.cmd == "hf":
-        cmd_hf(args)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
